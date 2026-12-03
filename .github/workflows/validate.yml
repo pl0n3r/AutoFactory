@@ -44,6 +44,14 @@ jobs:
       - run: npm ci --ignore-scripts
       - run: npm test
       - run: python3 -m unittest discover -s tests -p 'test_validate_required_check.py' -v
+      - name: Ejecutar contrato offline del caller Dependabot #488
+        run: |
+          set -euo pipefail
+          if [ -f .github/workflows/dependabot-lane.yml ] || [ -f tests/test_dependabot_lane_caller.py ]; then
+            test -f .github/workflows/dependabot-lane.yml
+            test -f tests/test_dependabot_lane_caller.py
+            python3 -m unittest -v tests.test_dependabot_lane_caller
+          fi
       - name: Ejecutar aceptación #258 y regresiones CI #267
         run: |
           set -euo pipefail
