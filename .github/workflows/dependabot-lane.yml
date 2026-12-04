@@ -1,0 +1,215 @@
+name: Dependabot protegido
+
+on:
+  workflow_run:
+    workflows: ['Validate']
+    types: [completed]
+  schedule:
+    - cron: '29 10 * * *'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: dependabot-${{ github.repository_id }}-${{ github.event_name }}
+  cancel-in-progress: false
+
+jobs:
+  verificar_dependabot:
+    if: github.repository == 'pl0n3r/AutoFactory' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: read
+    outputs:
+      verified: ${{ steps.verify.outputs.verified }}
+      authorized: ${{ steps.verify.outputs.authorized }}
+      pr_number: ${{ steps.verify.outputs.pr_number }}
+      head_sha: ${{ steps.verify.outputs.head_sha }}
+    steps:
+      - name: Verificar contexto y publicación protegida sin checkout
+        id: verify
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 - <<'PY'
+          import ast
+          import base64
+          import json
+          import os
+          import re
+          import subprocess
+
+          REPO = 'pl0n3r/AutoFactory'
+          FACTORY = 'pl0n3r/Factory'
+          MAIN = 'refs/heads/main'
+          ANCESTORS = (
+              'efcab168d9c07bd448987f0672b82d76de402252',
+              'fc57c85ad0d348a3a2f528cfc0e5c9802ce41800',
+              'dc4b5ad9bc06a4985ba53763804c0f9df097e9b8',
+              '7b0ffd5b62fa444c2e6f9e5f96f266c3fdf54f54',
+              'b0252dbaa3a4b3acf8e26516dcbbbbf5e27654d7',
+          )
+
+          def require(condition):
+              if not condition:
+                  raise ValueError('Evidencia incompleta o incoherente')
+
+          def unique(pairs):
+              result = {}
+              for key, value in pairs:
+                  require(key not in result)
+                  result[key] = value
+              return result
+
+          def decode(data):
+              return json.loads(data, object_pairs_hook=unique)
+
+          def sha(value):
+              require(isinstance(value, str) and re.fullmatch('[0-9a-f]{40}', value))
+              return value
+
+          def number(value):
+              require(type(value) is int and value > 0)
+              return value
+
+          def official(user):
+              return (user['login'] == 'dependabot[bot]' and
+                      number(user['id']) == 49699333 and user['type'] == 'Bot')
+
+          def api(path):
+              return decode(subprocess.check_output(
+                  ['gh', 'api', '--hostname', 'github.com', '--method', 'GET', path],
+                  timeout=15, stderr=subprocess.DEVNULL))
+
+          def file_at(get, repo, path, revision):
+              blob = get(f'repos/{repo}/contents/{path}?ref={sha(revision)}')
+              require(blob['type'] == 'file' and blob['encoding'] == 'base64')
+              return base64.b64decode(''.join(blob['content'].split()), validate=True)
+
+          def main_head(get):
+              ref = get(f'repos/{REPO}/git/ref/heads/main')
+              require(ref['ref'] == MAIN and ref['object']['type'] == 'commit')
+              return sha(ref['object']['sha'])
+
+          def kill_switch(get):
+              issue = get(f'repos/{FACTORY}/issues/767')
+              root = f'https://api.github.com/repos/{FACTORY}'
+              require(number(issue['number']) == 767 and issue['state'] == 'closed' and
+                      issue['url'] == root + '/issues/767' and issue['repository_url'] == root and
+                      issue['user']['login'] == 'pl0n3r')
+              body = issue['body']
+              require(len(re.findall(r'<!--\s*factory-unattended-kill-switch\b', body, re.I)) == 1)
+              marker = re.search(r'<!--\s*factory-unattended-kill-switch\s+(\{.*?\})\s*-->', body, re.S)
+              require(marker is not None)
+              value = decode(marker.group(1))
+              require(type(value['version']) is int and
+                      value == {'version': 1, 'state': 'RUNNING', 'owner': 'pl0n3r'})
+
+          def publication(get):
+              ref = get(f'repos/{FACTORY}/git/ref/tags/v1')
+              require(ref['ref'] == 'refs/tags/v1' and ref['object']['type'] == 'commit')
+              revision = sha(ref['object']['sha'])
+              rules = get(f'repos/{FACTORY}/rulesets/23958613')
+              require(rules['source'] == FACTORY and rules['target'] == 'tag' and
+                      rules['enforcement'] == 'active' and
+                      rules['conditions']['ref_name'] == {'include': ['refs/tags/v1'], 'exclude': []} and
+                      {'creation', 'update', 'deletion'} <= {rule['type'] for rule in rules['rules']})
+              for ancestor in ANCESTORS:
+                  result = get(f'repos/{FACTORY}/compare/{ancestor}...{revision}')
+                  require(result['merge_base_commit']['sha'] == ancestor and
+                          result['behind_by'] == 0 and result['status'] in ('ahead', 'identical'))
+              # Inspect the published map as data, never import/execute remote Python.
+              tree = ast.parse(file_at(get, FACTORY, 'scripts/dependabot_lane.py', revision))
+              maps = [node.value for node in tree.body if isinstance(node, ast.Assign)
+                      and any(isinstance(t, ast.Name) and t.id == 'POST_MERGE_CI' for t in node.targets)]
+              require(len(maps) == 1 and ast.literal_eval(maps[0])['pl0n3r/autofactory'] ==
+                      ('validate.yml', 'Validate', 'Validate / Pruebas y smoke Chrome'))
+              return revision
+
+          def run_identity(run, pr, head):
+              require(run['name'] == 'Validate' and run['event'] == 'pull_request' and
+                      run['status'] == 'completed' and run['conclusion'] == 'success' and
+                      run['repository']['full_name'] == REPO and run['head_repository']['full_name'] == REPO and
+                      official(run['actor']) and sha(run['head_sha']) == head)
+              linked = run['pull_requests']
+              require(len(linked) == 1 and number(linked[0]['number']) == pr and
+                      sha(linked[0]['head']['sha']) == head)
+
+          def verify(get, event_name, ref, repo, event_sha, event):
+              require(repo == REPO and ref == MAIN and event_name in ('workflow_run', 'schedule'))
+              main = main_head(get)
+              require(sha(event_sha) == main)
+              require(decode(file_at(get, REPO, 'datos.yml', main))['phase'] == 'construccion')
+              kill_switch(get)
+              pr, head = 0, ''
+              if event_name == 'workflow_run':
+                  payload = event['workflow_run']
+                  require(event['action'] == 'completed' and len(payload['pull_requests']) == 1)
+                  pr = number(payload['pull_requests'][0]['number'])
+                  head = sha(payload['head_sha'])
+                  run_identity(payload, pr, head)
+                  run_id = number(payload['id'])
+                  run = get(f'repos/{REPO}/actions/runs/{run_id}')
+                  workflow = get(f'repos/{REPO}/actions/workflows/validate.yml')
+                  require(number(run['id']) == run_id and number(run['workflow_id']) == number(workflow['id']) and
+                          workflow['path'] == '.github/workflows/validate.yml' and workflow['state'] == 'active')
+                  run_identity(run, pr, head)
+                  pull = get(f'repos/{REPO}/pulls/{pr}')
+                  require(number(pull['number']) == pr and pull['state'] == 'open' and pull['draft'] is False and
+                          official(pull['user']) and pull['head']['repo']['full_name'] == REPO and
+                          sha(pull['head']['sha']) == head and pull['base']['repo']['full_name'] == REPO and
+                          pull['base']['ref'] == 'main')
+              revision = publication(get)
+              require(main_head(get) == main)
+              return pr, head, revision
+
+          def main():
+              try:
+                  with open(os.environ['GITHUB_EVENT_PATH'], encoding='utf-8') as source:
+                      event = decode(source.read())
+                  pr, head, revision = verify(api, os.environ['GITHUB_EVENT_NAME'], os.environ['GITHUB_REF'],
+                                              os.environ['GITHUB_REPOSITORY'], os.environ['GITHUB_SHA'], event)
+              except (ValueError, KeyError, TypeError, IndexError, OSError, SyntaxError, subprocess.SubprocessError):
+                  print('Evidencia no verificable; no se delega escritura.')
+                  return
+              # #2218: published map alone is NOT post-squash capacity. Current reusable
+              # allows 20 min; AutoFactory needs >=25 min and a verified deadline. OWNER
+              # authorized preparation only. Never infer authorization from a future tag.
+              with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as out:
+                  out.write(f'verified=true\nauthorized=false\npr_number={pr}\nhead_sha={head}\n')
+              print(f'Publicación {revision} verificada; mutaciones deshabilitadas.')
+
+          if __name__ == '__main__':
+              main()
+          PY
+
+  dependabot:
+    needs: verificar_dependabot
+    if: false && needs.verificar_dependabot.outputs.authorized == 'true' && github.event_name == 'workflow_run'
+    permissions:
+      contents: write
+      actions: write
+      checks: read
+      issues: write
+      pull-requests: write
+    uses: pl0n3r/factory/.github/workflows/dependabot.yml@v1
+    with:
+      operation: dependabot
+      pr_number: ${{ fromJSON(needs.verificar_dependabot.outputs.pr_number || '0') }}
+      head_sha: ${{ needs.verificar_dependabot.outputs.head_sha }}
+
+  dependabot-sweep:
+    needs: verificar_dependabot
+    if: false && needs.verificar_dependabot.outputs.authorized == 'true' && github.event_name == 'schedule' && github.ref == 'refs/heads/main'
+    permissions:
+      contents: write
+      actions: write
+      checks: read
+      issues: write
+      pull-requests: write
+    uses: pl0n3r/factory/.github/workflows/dependabot.yml@v1
+    with:
+      operation: dependabot-sweep
